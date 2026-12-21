@@ -31,29 +31,41 @@ describe.each(['session.v4.jsonl', 'session.v4.jsonl.zstd'])('%s', name => {
     const { file, bytes } = store([
       '{"type":"session","version":4}',
       '',
-      '{"type":"tool/call","seq":7,"line":99}',
+      '{"type":"tool/call","seq":0,"line":99}',
       'bad json',
       '  ',
       '{"type":"step/start"}',
-      '{"type":"turn/end","seq":7}',
+      '{"type":"turn/end","seq":1}',
     ].join('\r\n'))
     const result = await scanSessions({ sessionsRoot: root })
     const [session] = result.sessions
     expect(session.eventCount).toBe(2)
     expect(session.issues).toMatchObject([
-      { code: 'turn-scope', line: 3, seq: 7 },
+      { code: 'turn-scope', line: 3, seq: 0 },
       { code: 'invalid-row', line: 4 },
       { code: 'invalid-row', line: 6, type: 'step/start' },
-      { code: 'turn-end-without-turn', line: 7, seq: 7 },
+      { code: 'turn-end-without-turn', line: 7, seq: 1 },
     ])
     const report = formatReport(result)
-    expect(report).toContain('line 3 seq 7 tool/call: turn-scope')
+    expect(report).toContain('line 3 seq 0 tool/call: turn-scope')
     expect(report).toContain('line 4: invalid-row: row is not valid JSON')
     expect(readFileSync(file).equals(bytes)).toBe(true)
 
     const decoded = decodeSessionFile(file, bytes)
     expect(decoded.issues).toEqual(session.issues.slice(1, 3))
-    expect(analyzeEvents(decoded.events).map(issue => issue.line)).toEqual([undefined, undefined])
+    for (const issue of analyzeEvents(decoded.events)) expect(issue).not.toHaveProperty('line')
+  })
+
+  it('locates repeated sequence numbers by row, not by looking up the event sequence', async () => {
+    store([
+      '{"type":"session","version":4}',
+      '{"type":"tool/call","seq":0}',
+      '',
+      '{"type":"tool/call","seq":0}',
+    ].join('\n'))
+    const { sessions } = await scanSessions({ sessionsRoot: root })
+    const scoped = sessions[0].issues.filter(issue => issue.code === 'turn-scope')
+    expect(scoped.map(issue => issue.line)).toEqual([2, 4])
   })
 
   it('reports the first missing header once rather than once per event', async () => {

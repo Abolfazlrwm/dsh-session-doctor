@@ -181,36 +181,35 @@ function sessionText(file: string, bytes: Uint8Array): string | undefined {
   }
 }
 
-/** Replay an in-memory list of events without assuming physical line numbers. */
+/** Replay an in-memory list without attaching file-specific metadata. */
 export function analyzeEvents(events: readonly EventRow[]): SessionIssue[] {
+  const analyze = eventAnalyzer()
   const issues: SessionIssue[] = []
-  const analyze = eventAnalyzer(issues)
-  for (const event of events) analyze(event)
+  for (const event of events) issues.push(...analyze(event))
   return issues
 }
 
-/** Carry only the current turn and step across event rows. */
-function eventAnalyzer(issues: SessionIssue[]) {
+/** Each replay keeps its own state and returns only the issues for the current event. */
+function eventAnalyzer() {
   let turn: number | null = null
   let step: number | null = null
   let nextTurn = 1
   let nextStep = 1
-  return (event: EventRow, line?: number) => {
-    const { seq, type } = event
-    function report(code: SessionIssue['code'], detail: string): void {
-      issues.push({ code, line, seq, type, detail })
-    }
+  return (event: EventRow): SessionIssue[] => {
+    const issues: SessionIssue[] = []
+    const seq = event.seq
+    const type = event.type
     switch (type) {
       case 'turn/start': {
-        if (turn !== null) report('turn-start-nested', 'turn/start while a turn is open')
+        if (turn !== null) issues.push({ code: 'turn-start-nested', seq, type, detail: 'turn/start while a turn is open' })
         turn = nextTurn
         step = null
         nextStep = 1
         break
       }
       case 'turn/end': {
-        if (turn === null) report('turn-end-without-turn', 'turn/end without an open turn')
-        else if (step !== null) report('turn-end-with-open-step', 'turn/end while a step is open')
+        if (turn === null) issues.push({ code: 'turn-end-without-turn', seq, type, detail: 'turn/end without an open turn' })
+        else if (step !== null) issues.push({ code: 'turn-end-with-open-step', seq, type, detail: 'turn/end while a step is open' })
         else {
           turn = null
           nextTurn += 1
@@ -219,26 +218,26 @@ function eventAnalyzer(issues: SessionIssue[]) {
         break
       }
       case 'step/start': {
-        if (turn === null) report('step-outside-turn', 'step/start outside an open turn')
-        else if (step !== null) report('step-start-nested', 'step/start while a step is open')
+        if (turn === null) issues.push({ code: 'step-outside-turn', seq, type, detail: 'step/start outside an open turn' })
+        else if (step !== null) issues.push({ code: 'step-start-nested', seq, type, detail: 'step/start while a step is open' })
         else {
           const declared = event.turn
           const declaredStep = event.step
           if (typeof declared === 'number' && declared !== turn) {
-            report('turn-sequence', `step/start declares turn ${declared} while turn ${turn} is open`)
+            issues.push({ code: 'turn-sequence', seq, type, detail: `step/start declares turn ${declared} while turn ${turn} is open` })
           }
           if (typeof declaredStep === 'number' && declaredStep !== nextStep) {
-            report(
-              'step-numbering',
-              `step/start declares step ${declaredStep} but the reader expects step ${nextStep} (the numbering restarted inside turn ${turn})`,
-            )
+            issues.push({
+              code: 'step-numbering', seq, type,
+              detail: `step/start declares step ${declaredStep} but the reader expects step ${nextStep} (the numbering restarted inside turn ${turn})`,
+            })
           }
           step = typeof declaredStep === 'number' ? declaredStep : nextStep
         }
         break
       }
       case 'step/end': {
-        if (turn === null || step === null) report('step-end-mismatch', 'step/end without an open turn and step')
+        if (turn === null || step === null) issues.push({ code: 'step-end-mismatch', seq, type, detail: 'step/end without an open turn and step' })
         else {
           step = null
           nextStep += 1
@@ -247,15 +246,16 @@ function eventAnalyzer(issues: SessionIssue[]) {
       }
       default: {
         if (TURN_SCOPED.has(type) && turn === null) {
-          report('turn-scope', `${type} outside an open turn`)
+          issues.push({ code: 'turn-scope', seq, type, detail: `${type} outside an open turn` })
         } else if ((STEP_SCOPED.has(type) || (type === 'tool/result' && event.surfaceOp === 'append')) && (turn === null || step === null)) {
-          report('turn-scope', `${type} without an open turn and step`)
+          issues.push({ code: 'turn-scope', seq, type, detail: `${type} without an open turn and step` })
         } else if (type === 'tool/result' && event.surfaceOp !== 'append' && turn === null) {
-          report('turn-scope', 'replacement tool/result outside an open turn')
+          issues.push({ code: 'turn-scope', seq, type, detail: 'replacement tool/result outside an open turn' })
         }
         break
       }
     }
+    return issues
   }
 }
 
@@ -344,7 +344,10 @@ async function scanGeneration(
   const file = join(dir, chosen.name)
   const base = { sessionDir, workspace, file, compressed: chosen.compressed }
   const issues: SessionIssue[] = []
-  const reader = rowReader(issues, eventAnalyzer(issues))
+  const analyze = eventAnalyzer()
+  const reader = rowReader(issues, (event, line) => {
+    for (const issue of analyze(event)) issues.push({ ...issue, line })
+  })
   try {
     await readSessionLines(file, chosen.compressed, reader.accept)
   } catch (error) {
