@@ -2,9 +2,11 @@
 
 import assert from 'node:assert/strict'
 import { execSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 
 // Use the checkout's installed peers, but require an actual tarball install for
 // session-doctor. A separate package scope avoids resolving a self-reference.
@@ -37,4 +39,23 @@ test('the installed bin runs a scan with its bundled chunks', () => {
   assert.equal(report.sessionsRoot, sessions)
   assert.equal(report.sessions.length, 1)
   assert.equal(report.sessions[0].issues[0].code, 'turn-scope')
+})
+
+test('the bundled row names the installed plugin and the tool can execute', async () => {
+  const plugin = join(consumer, 'node_modules', '@aturdana', 'dsh-session-doctor')
+  const manifest = JSON.parse(readFileSync(join(plugin, 'package.json'), 'utf8'))
+  const patch = readFileSync(join(plugin, manifest.dsh.bundle.patch), 'utf8')
+  // Check this bundle's single literal name, not the full Cordis patch language.
+  const name = patch.match(/^\s*name:\s*['"]?([^'"\s]+)['"]?\s*$/m)?.[1]
+  assert.equal(name, manifest.name, 'the bundle must load this scoped package')
+
+  const fromConsumer = createRequire(join(consumer, 'package.json'))
+  const entry = fromConsumer.resolve(name)
+  const { apply } = await import(pathToFileURL(entry).href)
+  const tools = []
+  apply({ tools: { register: tool => tools.push(tool) } })
+  assert.deepEqual(tools.map(tool => tool.name), ['session_doctor'])
+  const text = await tools[0].execute({ sessionsRoot: sessions }, { signal: new AbortController().signal })
+  assert.match(text, /turn-scope/)
+  assert.match(text, /--fixture--\/one/)
 })
