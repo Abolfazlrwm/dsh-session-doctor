@@ -91,6 +91,8 @@ session-doctor [--home <DSH_HOME>] [--sessions-root <dir>] [--json] [--all-gener
   `session-doctor --sessions-root ~/.dsh/sessions/--demo--/session-bad --all-generations`;
 - stops at the first directory level containing canonical regular files (at most two levels below the given path).
   A direct session scan never includes its siblings or descends into nested backups;
+- follows the [versioned filename rules](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.1/packages/session/session-format/src/filename.ts):
+  positive safe integers with no leading zeros. Legacy unversioned logs are not scanned;
 - exit codes: `0` clean, `1` suspect generations found, `2` usage/I/O failure. `--json` prints the structured report.
 
 ## Example output

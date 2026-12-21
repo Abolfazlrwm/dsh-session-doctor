@@ -40,6 +40,17 @@ it('uses a session directory directly, not its siblings, nested copies or lookal
   })
 })
 
+it('does not let padded or unsafe version numbers shadow the latest canonical file', async () => {
+  for (const label of ['0', '09', '9007199254740992']) {
+    writeFileSync(join(target, `session.v${label}.jsonl`), 'not a generation\n')
+  }
+  writeFileSync(join(target, 'session.v10.jsonl'), '{"type":"session","version":10}\n')
+  const latest = await scanSessions({ sessionsRoot: target })
+  expect(latest.sessions.map(session => session.version)).toEqual([10])
+  const all = await scanSessions({ sessionsRoot: target, allGenerations: true })
+  expect(all.sessions.map(session => session.version)).toEqual([10, 4, 3])
+})
+
 it('keeps relative paths and audits retained generations newest first', async () => {
   const sessionsRoot = relative(process.cwd(), target)
   const result = await scanSessions({ sessionsRoot, allGenerations: true })
