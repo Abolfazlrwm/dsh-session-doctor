@@ -8,7 +8,8 @@
  * @module dsh-session-doctor/scan
  */
 
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { readSessionLines } from './lines.ts'
+import { readdir, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -27,6 +28,8 @@ export interface SessionIssue {
     | 'step-numbering'
     | 'step-end-mismatch'
     | 'turn-scope'
+  /** One-based physical line in the decompressed JSONL, for row-specific issues. */
+  readonly line?: number
   /** Sequence number of the offending event, when the row parsed. */
   readonly seq?: number
   /** Event type of the offending row, when known. */
@@ -102,50 +105,70 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-/**
- * Decode one stored generation into its header row and event rows.
- * @param file - Absolute path to a `session.vN.jsonl[.zstd]` file.
- * @returns Parsed rows plus decode diagnostics.
- */
+const UNDECODABLE = 'compressed generation is not decodable'
+
+/** Shared row decoder for both supplied bytes and the incremental file scanner. */
+function rowReader(issues: SessionIssue[], onEvent: (event: EventRow, line: number) => void) {
+  let header: HeaderRow | undefined
+  let missingHeaderReported = false
+  let line = 0
+  let eventCount = 0
+
+  function accept(rawLine: string): void {
+    line += 1
+    const text = rawLine.trim()
+    if (text.length === 0) return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      issues.push({ code: 'invalid-row', line, detail: 'row is not valid JSON' })
+      return
+    }
+    if (!isRecord(parsed) || typeof parsed['type'] !== 'string') {
+      issues.push({ code: 'invalid-row', line, detail: 'row is not a session event object' })
+      return
+    }
+    if (header === undefined) {
+      if (parsed['type'] === 'session' && typeof parsed['version'] === 'number') {
+        header = parsed as unknown as HeaderRow
+        return
+      }
+      if (!missingHeaderReported) {
+        issues.push({ code: 'missing-header', line, detail: 'expected a session header before the first event' })
+        missingHeaderReported = true
+      }
+    }
+    if (typeof parsed['seq'] !== 'number') {
+      issues.push({ code: 'invalid-row', line, type: parsed['type'], detail: 'event row has no numeric seq' })
+      return
+    }
+    eventCount += 1
+    onEvent(parsed as unknown as EventRow, line)
+  }
+
+  function finish() {
+    if (header === undefined && !missingHeaderReported) {
+      issues.push({ code: 'missing-header', detail: 'generation has no session header row' })
+    }
+    return { header, eventCount }
+  }
+  return { accept, finish }
+}
+
+/** Decode an in-memory generation for callers that need the actual event rows. */
 export function decodeSessionFile(file: string, bytes: Uint8Array): {
   readonly header?: HeaderRow
   readonly events: readonly EventRow[]
   readonly issues: readonly SessionIssue[]
 } {
   const text = sessionText(file, bytes)
-  if (text === undefined) return { events: [], issues: [{ code: 'invalid-row', detail: 'compressed generation is not decodable' }] }
+  if (text === undefined) return { events: [], issues: [{ code: 'invalid-row', detail: UNDECODABLE }] }
   const issues: SessionIssue[] = []
-  let header: HeaderRow | undefined
   const events: EventRow[] = []
-  for (const rawLine of text.split('\n')) {
-    const line = rawLine.trim()
-    if (line.length === 0) continue
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(line)
-    } catch {
-      issues.push({ code: 'invalid-row', detail: 'row is not valid JSON' })
-      continue
-    }
-    if (!isRecord(parsed) || typeof parsed['type'] !== 'string') {
-      issues.push({ code: 'invalid-row', detail: 'row is not a session event object' })
-      continue
-    }
-    if (header === undefined) {
-      if (parsed['type'] === 'session' && typeof parsed['version'] === 'number') {
-        header = parsed as unknown as HeaderRow
-        continue
-      }
-      issues.push({ code: 'missing-header', detail: 'first row is not a session header' })
-    }
-    if (typeof parsed['seq'] !== 'number') {
-      issues.push({ code: 'invalid-row', type: parsed['type'], detail: 'event row has no numeric seq' })
-      continue
-    }
-    events.push(parsed as unknown as EventRow)
-  }
-  if (header === undefined) issues.push({ code: 'missing-header', detail: 'generation has no session header row' })
-  return { header, events, issues }
+  const reader = rowReader(issues, event => events.push(event))
+  for (const line of text.split('\n')) reader.accept(line)
+  return { header: reader.finish().header, events, issues }
 }
 
 function sessionText(file: string, bytes: Uint8Array): string | undefined {
@@ -158,32 +181,36 @@ function sessionText(file: string, bytes: Uint8Array): string | undefined {
   }
 }
 
-/**
- * Replay the V4 reader's turn/step/scope rules over decoded events and report
- * the first fatal signature per rule family.
- * @param events - Event rows in stored order.
- * @returns Issues in row order.
- */
+/** Replay an in-memory list of events without assuming physical line numbers. */
 export function analyzeEvents(events: readonly EventRow[]): SessionIssue[] {
   const issues: SessionIssue[] = []
+  const analyze = eventAnalyzer(issues)
+  for (const event of events) analyze(event)
+  return issues
+}
+
+/** Carry only the current turn and step across event rows. */
+function eventAnalyzer(issues: SessionIssue[]) {
   let turn: number | null = null
   let step: number | null = null
   let nextTurn = 1
   let nextStep = 1
-  for (const event of events) {
-    const seq = event.seq
-    const type = event.type
+  return (event: EventRow, line?: number) => {
+    const { seq, type } = event
+    function report(code: SessionIssue['code'], detail: string): void {
+      issues.push({ code, line, seq, type, detail })
+    }
     switch (type) {
       case 'turn/start': {
-        if (turn !== null) issues.push({ code: 'turn-start-nested', seq, type, detail: 'turn/start while a turn is open' })
+        if (turn !== null) report('turn-start-nested', 'turn/start while a turn is open')
         turn = nextTurn
         step = null
         nextStep = 1
         break
       }
       case 'turn/end': {
-        if (turn === null) issues.push({ code: 'turn-end-without-turn', seq, type, detail: 'turn/end without an open turn' })
-        else if (step !== null) issues.push({ code: 'turn-end-with-open-step', seq, type, detail: 'turn/end while a step is open' })
+        if (turn === null) report('turn-end-without-turn', 'turn/end without an open turn')
+        else if (step !== null) report('turn-end-with-open-step', 'turn/end while a step is open')
         else {
           turn = null
           nextTurn += 1
@@ -192,26 +219,26 @@ export function analyzeEvents(events: readonly EventRow[]): SessionIssue[] {
         break
       }
       case 'step/start': {
-        if (turn === null) issues.push({ code: 'step-outside-turn', seq, type, detail: 'step/start outside an open turn' })
-        else if (step !== null) issues.push({ code: 'step-start-nested', seq, type, detail: 'step/start while a step is open' })
+        if (turn === null) report('step-outside-turn', 'step/start outside an open turn')
+        else if (step !== null) report('step-start-nested', 'step/start while a step is open')
         else {
           const declared = event.turn
           const declaredStep = event.step
           if (typeof declared === 'number' && declared !== turn) {
-            issues.push({ code: 'turn-sequence', seq, type, detail: `step/start declares turn ${declared} while turn ${turn} is open` })
+            report('turn-sequence', `step/start declares turn ${declared} while turn ${turn} is open`)
           }
           if (typeof declaredStep === 'number' && declaredStep !== nextStep) {
-            issues.push({
-              code: 'step-numbering', seq, type,
-              detail: `step/start declares step ${declaredStep} but the reader expects step ${nextStep} (the numbering restarted inside turn ${turn})`,
-            })
+            report(
+              'step-numbering',
+              `step/start declares step ${declaredStep} but the reader expects step ${nextStep} (the numbering restarted inside turn ${turn})`,
+            )
           }
           step = typeof declaredStep === 'number' ? declaredStep : nextStep
         }
         break
       }
       case 'step/end': {
-        if (turn === null || step === null) issues.push({ code: 'step-end-mismatch', seq, type, detail: 'step/end without an open turn and step' })
+        if (turn === null || step === null) report('step-end-mismatch', 'step/end without an open turn and step')
         else {
           step = null
           nextStep += 1
@@ -220,17 +247,16 @@ export function analyzeEvents(events: readonly EventRow[]): SessionIssue[] {
       }
       default: {
         if (TURN_SCOPED.has(type) && turn === null) {
-          issues.push({ code: 'turn-scope', seq, type, detail: `${type} outside an open turn` })
+          report('turn-scope', `${type} outside an open turn`)
         } else if ((STEP_SCOPED.has(type) || (type === 'tool/result' && event.surfaceOp === 'append')) && (turn === null || step === null)) {
-          issues.push({ code: 'turn-scope', seq, type, detail: `${type} without an open turn and step` })
+          report('turn-scope', `${type} without an open turn and step`)
         } else if (type === 'tool/result' && event.surfaceOp !== 'append' && turn === null) {
-          issues.push({ code: 'turn-scope', seq, type, detail: 'replacement tool/result outside an open turn' })
+          report('turn-scope', 'replacement tool/result outside an open turn')
         }
         break
       }
     }
   }
-  return issues
 }
 
 /** Derive the default Harness home from the environment. */
@@ -316,24 +342,29 @@ async function scanGeneration(
   chosen: { name: string; version: number; compressed: boolean },
 ): Promise<SessionReport> {
   const file = join(dir, chosen.name)
-  let bytes: Uint8Array
+  const base = { sessionDir, workspace, file, compressed: chosen.compressed }
+  const issues: SessionIssue[] = []
+  const reader = rowReader(issues, eventAnalyzer(issues))
   try {
-    bytes = new Uint8Array(await readFile(file))
-  } catch {
-    return { sessionDir, workspace, file, compressed: chosen.compressed, eventCount: 0, readable: false, issues: [{ code: 'invalid-row', detail: 'file is not readable' }] }
+    await readSessionLines(file, chosen.compressed, reader.accept)
+  } catch (error) {
+    const { code, syscall } = error as NodeJS.ErrnoException
+    const badFrame = chosen.compressed && code?.startsWith('ZSTD_')
+    if (!badFrame && !syscall) throw error
+    // Do not report partial state from a read or frame that failed partway through.
+    return {
+      ...base, version: chosen.version, eventCount: 0, readable: false,
+      issues: [{ code: 'invalid-row', detail: badFrame ? UNDECODABLE : 'file is not readable' }],
+    }
   }
-  const decoded = decodeSessionFile(file, bytes)
-  const issues = [...decoded.issues, ...analyzeEvents(decoded.events)]
+  const { header, eventCount } = reader.finish()
   return {
-    sessionDir,
-    workspace,
-    file,
-    version: decoded.header?.version ?? chosen.version,
-    compressed: chosen.compressed,
-    sessionId: decoded.header?.id,
-    cwd: decoded.header?.cwd,
-    eventCount: decoded.events.length,
-    readable: decoded.header !== undefined,
+    ...base,
+    version: header?.version ?? chosen.version,
+    sessionId: header?.id,
+    cwd: header?.cwd,
+    eventCount,
+    readable: header !== undefined,
     issues,
   }
 }
@@ -350,7 +381,12 @@ export function formatReport(result: ScanResult): string {
     lines.push(`  file: ${session.file}`)
     lines.push(`  events: ${session.eventCount}, version: ${String(session.version ?? '?')}`)
     for (const issue of session.issues.slice(0, 8)) {
-      lines.push(`  - seq ${String(issue.seq ?? '?')} ${issue.type ?? ''}: ${issue.code}: ${issue.detail}`)
+      const location = [
+        issue.line !== undefined && `line ${issue.line}`,
+        issue.seq !== undefined && `seq ${issue.seq}`,
+        issue.type,
+      ].filter(Boolean).join(' ')
+      lines.push(`  - ${location ? `${location}: ` : ''}${issue.code}: ${issue.detail}`)
     }
     if (session.issues.length > 8) lines.push(`  … ${session.issues.length - 8} more`)
   }
