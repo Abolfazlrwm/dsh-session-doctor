@@ -17,6 +17,7 @@ function usage(): string {
     'generations whose stored events violate the reader turn/step/scope rules.',
     'By default only the highest generation per session is audited; --all-generations',
     'also validates every retained predecessor.',
+    'Root priority: --sessions-root, --home, $DSH_HOME, then ~/.dsh.',
     'Exit codes: 0 clean, 1 suspect generations found, 2 usage or I/O failure.',
     '',
   ].join('\n')

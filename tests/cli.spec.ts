@@ -67,6 +67,21 @@ it('does not report a missing or non-directory root as clean', () => {
   expect(cli('--home', home).status).toBe(0)
 })
 
+it('honors explicit roots and homes ahead of the ambient DSH_HOME', () => {
+  const otherHome = join(home, 'other home')
+  const otherRoot = join(otherHome, 'sessions')
+  const explicit = join(home, 'selected root')
+  mkdirSync(otherRoot, { recursive: true })
+  mkdirSync(explicit)
+  const fromHome = cli('--home', otherHome, '--json')
+  expect(JSON.parse(fromHome.stdout).sessionsRoot).toBe(otherRoot)
+  const fromRoot = cli('--sessions-root', explicit, '--home', otherHome, '--json')
+  expect(JSON.parse(fromRoot.stdout).sessionsRoot).toBe(explicit)
+  const missing = cli('--home', otherHome, '--sessions-root', join(home, 'missing'))
+  expect(missing.status).toBe(2)
+  expect(missing.stdout).toBe('')
+})
+
 it('accepts a dash-prefixed path after an equals sign', () => {
   const workspace = '--work--'
   mkdirSync(join(home, workspace))
